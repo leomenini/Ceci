@@ -16,6 +16,7 @@ import { preguntar, GeminiError } from './gemini.js'
 import { crearCola } from './cola.js'
 import { crearRateLimit } from './rateLimit.js'
 import { crearHistorial } from './historial.js'
+import { readGeminiApiKey } from './secrets.js'
 
 // Bot completo: whitelist, palabra clave, delay aleatorio, cola por chat, rate limit
 // e historial. Con modoSugerencia en true no manda nada: imprime por consola.
@@ -45,7 +46,7 @@ try {
 //   WA_PAIRING_NUMBER=59891234567 npm start
 const NUMERO_VINCULACION = (process.env.WA_PAIRING_NUMBER ?? '').replace(/\D/g, '')
 
-const API_KEY = process.env.GEMINI_API_KEY
+const API_KEY = readGeminiApiKey()
 if (!API_KEY) {
   console.error('[config] falta GEMINI_API_KEY. Copia .env.example a .env y pega la key.')
   process.exit(1)
@@ -89,6 +90,7 @@ const loEnvioElBot = (id) => Boolean(id) && idsEnviados.has(id)
 // Una sola reconexion en vuelo: si el evento close llega dos veces, sin esta
 // guarda quedan dos sockets vivos y cada mensaje se procesa por duplicado.
 let reconexionAgendada = false
+let failedReconnects = 0
 let socketActual = null
 const historial = crearHistorial({
   maxMensajes: config.historialMaxMensajes,
@@ -190,6 +192,7 @@ async function conectar() {
 
     if (connection === 'open') {
       reconexionAgendada = false
+      failedReconnects = 0
       console.log(`\n[ok] conectado como ${sock.user?.id} (${sock.user?.name ?? 's/n'})`)
       console.log(`[ok] sesion: ${AUTH_DIR}`)
       console.log(
@@ -237,7 +240,14 @@ async function conectar() {
       sock.ev.removeAllListeners('creds.update')
 
       console.log(`[reconectando] conexion cerrada (codigo ${codigo ?? '?'})`)
-      setTimeout(conectar, 3000)
+      // La guarda se suelta aca y no solo al conectar: si no, con dos cierres
+      // seguidos (corte de internet) se dejaba de reintentar y el proceso moria.
+      const retryMs = Math.min(3000 * 2 ** failedReconnects, 60_000)
+      failedReconnects++
+      setTimeout(() => {
+        reconexionAgendada = false
+        conectar()
+      }, retryMs)
     }
   })
 
@@ -359,8 +369,9 @@ async function responder(sock, jid, msg, consulta) {
 
 // Apagado limpio: cerrar el socket antes de salir, en vez de cortar el proceso
 // a la mitad de un envio.
+// SIGINT es Ctrl+C; SIGTERM es lo que manda systemd/Podman al parar el servicio.
 let cerrando = false
-process.on('SIGINT', () => {
+function shutdown() {
   if (cerrando) process.exit(1)
   cerrando = true
   console.log('\n[fin] cerrando la conexion...')
@@ -370,7 +381,9 @@ process.on('SIGINT', () => {
     // el socket ya estaba muerto: no hay nada que cerrar
   }
   setTimeout(() => process.exit(0), 500)
-})
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
 
 conectar().catch((err) => {
   console.error('[error] no se pudo arrancar:', err)

@@ -1,0 +1,24 @@
+[Unit]
+Description=Ceci, bot de WhatsApp
+
+[Container]
+Image=localhost/ceci:latest
+ContainerName=ceci
+Volume=%h/ceci-data/auth:/app/auth
+Volume=%h/ceci-data/whitelist.json:/app/whitelist.json:ro
+Volume=%d/gemini_api_key:/run/secrets/gemini_api_key:ro
+Environment=GEMINI_API_KEY_FILE=/run/secrets/gemini_api_key
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+PodmanArgs=--memory=400m
+
+[Service]
+LoadCredentialEncrypted=gemini_api_key:%h/.config/ceci/gemini_api_key.cred
+# on-failure y no always: si WhatsApp cierra la sesion, Ceci sale con 0 y no
+# conviene que reintente en loop.
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

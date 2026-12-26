@@ -1,0 +1,153 @@
+diff --git a/.containerignore b/.containerignore
+new file mode 100644
+index 0000000..e714035
+--- /dev/null
++++ b/.containerignore
+@@ -0,0 +1,6 @@
++.git
++node_modules
++auth
++auth-*
++.env*
++whitelist.json
+diff --git a/Containerfile b/Containerfile
+new file mode 100644
+index 0000000..3aad5ba
+--- /dev/null
++++ b/Containerfile
+@@ -0,0 +1,8 @@
++FROM docker.io/library/node:24-slim
++WORKDIR /app
++ENV NODE_ENV=production
++COPY package.json package-lock.json ./
++RUN npm ci --omit=dev
++COPY config.json ./
++COPY src ./src
++CMD ["node", "src/index.js"]
+diff --git a/deploy/ceci.container b/deploy/ceci.container
+new file mode 100644
+index 0000000..5b6830b
+--- /dev/null
++++ b/deploy/ceci.container
+@@ -0,0 +1,24 @@
++[Unit]
++Description=Ceci, bot de WhatsApp
++
++[Container]
++Image=localhost/ceci:latest
++ContainerName=ceci
++Volume=%h/ceci-data/auth:/app/auth
++Volume=%h/ceci-data/whitelist.json:/app/whitelist.json:ro
++Volume=%d/gemini_api_key:/run/secrets/gemini_api_key:ro
++Environment=GEMINI_API_KEY_FILE=/run/secrets/gemini_api_key
++ReadOnly=true
++DropCapability=all
++NoNewPrivileges=true
++PodmanArgs=--memory=400m
++
++[Service]
++LoadCredentialEncrypted=gemini_api_key:%h/.config/ceci/gemini_api_key.cred
++# on-failure y no always: si WhatsApp cierra la sesion, Ceci sale con 0 y no
++# conviene que reintente en loop.
++Restart=on-failure
++RestartSec=30
++
++[Install]
++WantedBy=default.target
+diff --git a/src/index.js b/src/index.js
+index 48ce15b..abcdf2d 100644
+--- a/src/index.js
++++ b/src/index.js
+@@ -16,6 +16,7 @@ import { preguntar, GeminiError } from './gemini.js'
+ import { crearCola } from './cola.js'
+ import { crearRateLimit } from './rateLimit.js'
+ import { crearHistorial } from './historial.js'
++import { readGeminiApiKey } from './secrets.js'
+ 
+ // Bot completo: whitelist, palabra clave, delay aleatorio, cola por chat, rate limit
+ // e historial. Con modoSugerencia en true no manda nada: imprime por consola.
+@@ -45,7 +46,7 @@ try {
+ //   WA_PAIRING_NUMBER=59891234567 npm start
+ const NUMERO_VINCULACION = (process.env.WA_PAIRING_NUMBER ?? '').replace(/\D/g, '')
+ 
+-const API_KEY = process.env.GEMINI_API_KEY
++const API_KEY = readGeminiApiKey()
+ if (!API_KEY) {
+   console.error('[config] falta GEMINI_API_KEY. Copia .env.example a .env y pega la key.')
+   process.exit(1)
+@@ -89,6 +90,7 @@ const loEnvioElBot = (id) => Boolean(id) && idsEnviados.has(id)
+ // Una sola reconexion en vuelo: si el evento close llega dos veces, sin esta
+ // guarda quedan dos sockets vivos y cada mensaje se procesa por duplicado.
+ let reconexionAgendada = false
++let failedReconnects = 0
+ let socketActual = null
+ const historial = crearHistorial({
+   maxMensajes: config.historialMaxMensajes,
+@@ -190,6 +192,7 @@ async function conectar() {
+ 
+     if (connection === 'open') {
+       reconexionAgendada = false
++      failedReconnects = 0
+       console.log(`\n[ok] conectado como ${sock.user?.id} (${sock.user?.name ?? 's/n'})`)
+       console.log(`[ok] sesion: ${AUTH_DIR}`)
+       console.log(
+@@ -237,7 +240,14 @@ async function conectar() {
+       sock.ev.removeAllListeners('creds.update')
+ 
+       console.log(`[reconectando] conexion cerrada (codigo ${codigo ?? '?'})`)
+-      setTimeout(conectar, 3000)
++      // La guarda se suelta aca y no solo al conectar: si no, con dos cierres
++      // seguidos (corte de internet) se dejaba de reintentar y el proceso moria.
++      const retryMs = Math.min(3000 * 2 ** failedReconnects, 60_000)
++      failedReconnects++
++      setTimeout(() => {
++        reconexionAgendada = false
++        conectar()
++      }, retryMs)
+     }
+   })
+ 
+@@ -359,8 +369,9 @@ async function responder(sock, jid, msg, consulta) {
+ 
+ // Apagado limpio: cerrar el socket antes de salir, en vez de cortar el proceso
+ // a la mitad de un envio.
++// SIGINT es Ctrl+C; SIGTERM es lo que manda systemd/Podman al parar el servicio.
+ let cerrando = false
+-process.on('SIGINT', () => {
++function shutdown() {
+   if (cerrando) process.exit(1)
+   cerrando = true
+   console.log('\n[fin] cerrando la conexion...')
+@@ -370,7 +381,9 @@ process.on('SIGINT', () => {
+     // el socket ya estaba muerto: no hay nada que cerrar
+   }
+   setTimeout(() => process.exit(0), 500)
+-})
++}
++process.on('SIGINT', shutdown)
++process.on('SIGTERM', shutdown)
+ 
+ conectar().catch((err) => {
+   console.error('[error] no se pudo arrancar:', err)
+diff --git a/src/secrets.js b/src/secrets.js
+new file mode 100644
+index 0000000..671e7b1
+--- /dev/null
++++ b/src/secrets.js
+@@ -0,0 +1,16 @@
++import { readFileSync } from 'node:fs'
++
++/**
++ * Lee la key de Gemini del entorno o, si esta GEMINI_API_KEY_FILE, de ese archivo.
++ * En el homeserver la deja ahi systemd, ya descifrada y solo mientras corre el servicio.
++ */
++export function readGeminiApiKey(env = process.env) {
++  if (env.GEMINI_API_KEY) return env.GEMINI_API_KEY.trim()
++  if (!env.GEMINI_API_KEY_FILE) return ''
++  try {
++    return readFileSync(env.GEMINI_API_KEY_FILE, 'utf8').trim()
++  } catch (err) {
++    console.error(`[config] no pude leer GEMINI_API_KEY_FILE: ${err.message}`)
++    return ''
++  }
++}

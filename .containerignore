@@ -1,0 +1,6 @@
+.git
+node_modules
+auth
+auth-*
+.env*
+whitelist.json
